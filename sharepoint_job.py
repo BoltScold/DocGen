@@ -156,6 +156,65 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+def enable_update_fields_on_open(docx_path: str) -> None:
+    temporary_docx = docx_path + ".fields.tmp"
+
+    namespaces = {
+        "w": (
+            "http://schemas.openxmlformats.org/"
+            "wordprocessingml/2006/main"
+        )
+    }
+
+    with zipfile.ZipFile(docx_path, "r") as source_archive:
+        settings_xml = source_archive.read("word/settings.xml")
+        root = etree.fromstring(settings_xml)
+
+        update_fields = root.find(
+            "w:updateFields",
+            namespaces,
+        )
+
+        if update_fields is None:
+            update_fields = etree.SubElement(
+                root,
+                (
+                    "{http://schemas.openxmlformats.org/"
+                    "wordprocessingml/2006/main}"
+                    "updateFields"
+                ),
+            )
+
+        update_fields.set(
+            (
+                "{http://schemas.openxmlformats.org/"
+                "wordprocessingml/2006/main}"
+                "val"
+            ),
+            "true",
+        )
+
+        updated_settings = etree.tostring(
+            root,
+            xml_declaration=True,
+            encoding="UTF-8",
+            standalone=True,
+        )
+
+        with zipfile.ZipFile(
+            temporary_docx,
+            "w",
+            compression=zipfile.ZIP_DEFLATED,
+        ) as target_archive:
+            for item in source_archive.infolist():
+                content = source_archive.read(item.filename)
+
+                if item.filename == "word/settings.xml":
+                    content = updated_settings
+
+                target_archive.writestr(item, content)
+
+    os.replace(temporary_docx, docx_path)
 
 def html_to_word_richtext(html: str) -> RichText:
     """
@@ -1867,14 +1926,27 @@ def build_report(
         f"DOCX aus Template erzeugt: {output_path}"
     )
 
-    update_toc_page_numbers_without_roundtrip(
-        docx_path=output_path,
-        first_content_page=3,
-    )
+    try:
+        update_toc_page_numbers_without_roundtrip(
+            docx_path=output_path,
+            first_content_page=3,
+        )
 
-    print(
-        f"TOC-Seitenzahlen aktualisiert: {output_path}"
-    )
+        logger.info(
+            "TOC-Seitenzahlen serverseitig aktualisiert: %s",
+            output_path,
+        )
+
+    except FileNotFoundError as exc:
+        if "LibreOffice wurde nicht gefunden" not in str(exc):
+            raise
+
+        enable_update_fields_on_open(output_path)
+
+        logger.warning(
+            "LibreOffice ist nicht verfügbar. "
+            "Das Inhaltsverzeichnis wird beim Öffnen in Word aktualisiert."
+        )
 
     if not export_pdf:
         return
