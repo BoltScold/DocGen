@@ -33,6 +33,9 @@
 #     return jsonify(run_id=run_id, status="queued"), 202
 
 import os
+import logging
+import hashlib
+import uuid
 import html as html_lib
 import zipfile
 from lxml import etree
@@ -56,9 +59,9 @@ from typing import List, Dict, Any
 from dotenv import load_dotenv
 from office365.sharepoint.client_context import ClientContext
 from office365.sharepoint.listitems.caml.query import CamlQuery
-from pprint import pprint
 from pathlib import Path
 from collections import defaultdict
+from xml.sax.saxutils import escape as xml_escape
 from bs4 import BeautifulSoup, NavigableString, Tag
 from docxtpl import RichText
 
@@ -123,12 +126,36 @@ CHAPTER_MAPPING = {
 
     "Handlungsempfehlungen":
         "paragraphs_handlungsempfehlungen",
+    "Tragfähigkeit Dachkonstruktion":
+        "paragraphs_dachkonstruktion_ueberpruefung",
+    "Untersuchung Druckfestigkeit":
+        "paragraphs_untersuchung_waermedaemmung",
+    "Schwachstellen Dämmung":
+        "paragraphs_feststellung_schwachstellen",
+    "Belastbarkeit PV-Anlage":
+        "paragraphs_empfehlungen_belastbarkeit",
+    "Bestandspläne":
+        "paragraphs_bestandsplaene",
+    "Gesamtübersicht Dachflächen":
+        "paragraphs_gesamtuebersicht",
+    "Lastannahmen PV-Anlage":
+        "paragraphs_lastannahmen",
+    "Verstärkungsmaßnahmen":
+        "paragraphs_verstaerkungsmassnahmen",
 }
 
 TABLE_CHAPTER_MAPPING = {
     "Dachprobenanalyse": "table_rows_dachprobenanalyse",
     "Dachsichtbegutachtung": "table_rows_dachsichtbegutachtung",
 }
+
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger(__name__)
+
 
 def html_to_word_richtext(html: str) -> RichText:
     """
@@ -1363,6 +1390,10 @@ def upload_file_to_sharepoint_folder(
 def extract_from_sharepoint(gutachten_texte_filtered_items, texts) -> Dict[str, List]:
     result = {
     "paragraphs_begutachtungsziel": [],
+    "paragraphs_bestandsplaene": [],
+    "paragraphs_gesamtuebersicht": [],
+    "paragraphs_lastannahmen": [],
+    "paragraphs_verstaerkungsmassnahmen": [],
     "paragraphs_dachproben_sichtbegutachtung": [],
     "paragraphs_dachflaechen_aufmass": [],
     "paragraphs_dachprobenanalyse": [],
@@ -1386,8 +1417,20 @@ def extract_from_sharepoint(gutachten_texte_filtered_items, texts) -> Dict[str, 
     "table_rows_dachsichtbegutachtung": [],
     }
     
-    #Ergebnis durchlaufen
-    for item in gutachten_texte_filtered_items:
+    def item_sort_key(item):
+        props = item.properties
+        try:
+            index_value = int(str(props.get("field_1") or "").strip())
+        except (TypeError, ValueError):
+            index_value = 10**9
+        return (
+            str(props.get("field_5") or "").casefold(),
+            index_value,
+            int(props.get("ID") or 0),
+        )
+
+    # Innerhalb jedes Kapitels numerisch nach der SharePoint-Spalte Index.
+    for item in sorted(gutachten_texte_filtered_items, key=item_sort_key):
         props       = item.properties
         level       = props.get("field_2", "")
         data        = props.get("field_4", "")
@@ -1410,13 +1453,10 @@ def extract_from_sharepoint(gutachten_texte_filtered_items, texts) -> Dict[str, 
             table_rows = extract_table_rows_from_data_field(data)
             result[table_target].extend(table_rows)
 
-            print(
-                f"TABLE DEBUG | Dach={props.get('Dach_ID')!r} "
-                f"| Kapitel={chapter!r} | Zeilen={len(table_rows)}"
+            logger.debug(
+                "Tabelle Dach=%r Kapitel=%r Zeilen=%d",
+                props.get("Dach_ID"), chapter, len(table_rows),
             )
-            for row_index, row in enumerate(table_rows, start=1):
-                print(f"  Zeile {row_index}: {row!r}")
-
             # Table rows must never enter a paragraph/RichText list.
             continue
 
@@ -1430,53 +1470,13 @@ def extract_from_sharepoint(gutachten_texte_filtered_items, texts) -> Dict[str, 
         target = CHAPTER_MAPPING.get(chapter)
         if target:
             result[target].append(para_dict)
+        else:
+            raise ValueError(f"Unbekanntes Kapitel ohne Mapping: {chapter!r}")
 
-        # if chapter == "Begutachtungsziel":
-        #     paragraphs_begutachtungsziel.append(para_dict)
-        # elif chapter == "Dachproben & Sichtbegutachtung":
-        #     paragraphs_dachproben_sichtbegutachtung.append(para_dict)
-        # elif chapter == "Dachflächen Aufmaß":
-        #     paragraphs_dachflaechen_aufmass.append(para_dict)
-        # elif chapter == "Dachprobenanalyse":
-        #     paragraphs_dachprobenanalyse.append(para_dict)
-        # elif chapter == "Dachsichtbegutachtung":
-        #     paragraphs_dachsichtbegutachtung.append(para_dict)
-        # elif chapter == "Gesamtbewertung":
-        #     paragraphs_gesamtbewertung.append(para_dict)
-        # elif chapter == "Dachaufbau & Analyse":
-        #     paragraphs_dachaufbau_analyse.append(para_dict)
-        # elif chapter == "U-Wert Berechnung":
-        #     paragraphs_u_wert_berechnung.append(para_dict)
-        # elif chapter == "Effizienz Beurteilung":
-        #     paragraphs_effizienz_beurteilung.append(para_dict)
-        # elif chapter == "Energiebilanz & Empfehlungen":
-        #     paragraphs_energiebilanz_empfehlungen.append(para_dict)
-        # elif chapter == "Statikprüfung":
-        #     paragraphs_statikpruefung.append(para_dict)
-        # elif chapter == "Dachkonstruktion Überprüfung":
-        #     paragraphs_dachkonstruktion_ueberpruefung.append(para_dict)
-        # elif chapter == "Wärmedämmung & Druckfestigkeit":
-        #     paragraphs_waermedaemmung_druckfestigkeit.append(para_dict)
-        # elif chapter == "Untersuchung Wärmedämmung":
-        #     paragraphs_untersuchung_waermedaemmung.append(para_dict)
-        # elif chapter == "Feststellung Schwachstellen":
-        #     paragraphs_feststellung_schwachstellen.append(para_dict)
-        # elif chapter == "Empfehlungen Belastbarkeit":
-        #     paragraphs_empfehlungen_belastbarkeit.append(para_dict)
-        # elif chapter == "Gebäudegeometrie":
-        #     paragraphs_gebaeudegeometrie.append(para_dict)
-        # elif chapter == "Brandschutz":
-        #     paragraphs_brandschutz.append(para_dict)
-        # elif chapter == "Gesamtbewertung DS PV":
-        #     paragraphs_gesamtbewertung_ds_pv.append(para_dict)
-        # elif chapter == "Handlungsempfehlungen":
-        #     paragraphs_handlungsempfehlungen.append(para_dict)
-
-        # else:
-        #     # If there are any extra levels (or missing ones), you can either skip or log them.
-        #     # print(f"Warning: Unmapped Level '{level}'. Skipping.")
-        #     continue
-
+    logger.debug(
+        "Kapitelbelegung: %s",
+        {key: len(value) for key, value in result.items() if isinstance(value, list)},
+    )
     result["texts"] = texts
     return result
 
@@ -1495,25 +1495,37 @@ def extract_table_rows_from_data_field(raw_data: str) -> List[Dict[str, Any]]:
         plain_text.replace("\u200b", "").replace("\xa0", " ").strip()
     )
 
-    parts = [part.strip() for part in re.split(r"_\|_", plain_text)]
-    parts = [part for part in parts if part]
+    parts = [
+    part.strip()
+    for part in re.split(r"_\|_", plain_text)
+    ]
 
-    if len(parts) % 3 != 0:
-        raise ValueError(
-            "Ungültige Tabellendaten: Nach dem Entfernen des SharePoint-HTML "
-            f"wurden {len(parts)} Werte gefunden; erwartet wird ein Vielfaches "
-            f"von 3 (Nr., Beschreibung, Bild). Werte={parts!r}"
+    # Leere Felder bleiben erhalten.
+    # Falls der letzte Datensatz ohne abschließendes leeres Bildfeld endet,
+    # bis zur vollständigen Dreiergruppe ergänzen.
+    missing_fields = (-len(parts)) % 3
+
+    if missing_fields:
+        logger.warning(
+            "Tabellendaten werden um %d leere Felder ergänzt.",
+            missing_fields,
         )
+        parts.extend([""] * missing_fields)
 
     rows: List[Dict[str, Any]] = []
+
     for index in range(0, len(parts), 3):
         nr, description, image_src = parts[index:index + 3]
+        if not nr and not description and not image_src:
+            continue
+
         rows.append({
             "nr": nr,
             "description": description,
             "image_src": image_src,
             "image": "",
         })
+
     return rows
 
 def build_report(
@@ -1540,7 +1552,7 @@ def build_report(
             for k, v in p.items():
                 if isinstance(v, str):
                     # convert escaped newline tokens to real newline
-                    p2[k] = v.replace("\\n", "\n").replace(r"\n", "/n")
+                    p2[k] = v.replace("\\n", "\n").replace("\\n", "\n")
                 else:
                     p2[k] = v
             out.append(p2)
@@ -1574,9 +1586,21 @@ def build_report(
         if not img_src:
             return None
 
-        # Build server relative path (adjust if your SharePoint path differs)
-        server_url = "/Freigegebene%20Dokumente/Dev_Vincent/Images/"
-        server_path = server_url + img_src
+        # SharePoint-Rich-Text dekodieren und HTML entfernen
+        decoded_src = html_lib.unescape(str(img_src))
+        src_soup = BeautifulSoup(decoded_src, "html.parser")
+        clean_src = src_soup.get_text("", strip=True).replace("\\", "/")
+        clean_src = clean_src.lstrip("/")
+
+        # Serverrelativen Pfad zur Bibliothek "Projektdaten" bilden
+        if clean_src.startswith("sites/Norproof/"):
+            server_path = "/" + clean_src
+        elif clean_src.startswith("Projektdaten/"):
+            server_path = "/sites/Norproof/" + clean_src
+        else:
+            server_path = "/sites/Norproof/Projektdaten/" + clean_src
+
+        print(f"Lade Bild aus SharePoint: {server_path}")
         # print(f"Fetching image from {server_path}")
 
         # 2) Download once into PIL
@@ -1603,7 +1627,12 @@ def build_report(
             pil_img = _image_cache[server_path]
 
         # Save locally under temp dir
-        local_filename = os.path.basename(img_src)
+        extension = Path(clean_src).suffix.lower() or ".jpg"
+        if extension not in {".jpg", ".jpeg", ".png"}:
+            extension = ".jpg"
+        path_hash = hashlib.sha256(server_path.encode("utf-8")).hexdigest()[:20]
+        local_filename = f"image_{path_hash}{extension}"
+
         # ensure unique file name in temp dir to avoid collisions
         local_path = os.path.join(_temp_img_dir, local_filename)
         try:
@@ -1650,6 +1679,18 @@ def build_report(
     # Normalize paragraphs (existing keys in your original code)
     paragraphs_begutachtungsziel = convert_rich_text(
         normalize_newlines(data.get("paragraphs_begutachtungsziel", []))
+    )
+    paragraphs_bestandsplaene = convert_rich_text(
+        normalize_newlines(data.get("paragraphs_bestandsplaene", []))
+    )
+    paragraphs_gesamtuebersicht = convert_rich_text(
+        normalize_newlines(data.get("paragraphs_gesamtuebersicht", []))
+    )
+    paragraphs_lastannahmen = convert_rich_text(
+        normalize_newlines(data.get("paragraphs_lastannahmen", []))
+    )
+    paragraphs_verstaerkungsmassnahmen = convert_rich_text(
+        normalize_newlines(data.get("paragraphs_verstaerkungsmassnahmen", []))
     )
     paragraphs_dachproben_sichtbegutachtung = convert_rich_text(
         normalize_newlines(data.get("paragraphs_dachproben_sichtbegutachtung", []))
@@ -1710,7 +1751,9 @@ def build_report(
     )
 
     # Build images inside generic paragraph lists if type == image
-    all_paragraphs = (paragraphs_begutachtungsziel + paragraphs_dachproben_sichtbegutachtung +
+    all_paragraphs = (paragraphs_begutachtungsziel + paragraphs_bestandsplaene +
+                      paragraphs_gesamtuebersicht + paragraphs_lastannahmen +
+                      paragraphs_verstaerkungsmassnahmen + paragraphs_dachproben_sichtbegutachtung +
                       paragraphs_dachflaechen_aufmass + paragraphs_dachprobenanalyse + paragraphs_dachsichtbegutachtung + paragraphs_gesamtbewertung +
                       paragraphs_dachaufbau_analyse + paragraphs_u_wert_berechnung +
                       paragraphs_effizienz_beurteilung + paragraphs_energiebilanz_empfehlungen +
@@ -1768,6 +1811,10 @@ def build_report(
     context = {
         "page_break": "\f",  # Word’s page-break marker
         "paragraphs_begutachtungsziel": paragraphs_begutachtungsziel,
+        "paragraphs_bestandsplaene": paragraphs_bestandsplaene,
+        "paragraphs_gesamtuebersicht": paragraphs_gesamtuebersicht,
+        "paragraphs_lastannahmen": paragraphs_lastannahmen,
+        "paragraphs_verstaerkungsmassnahmen": paragraphs_verstaerkungsmassnahmen,
         "paragraphs_dachproben_sichtbegutachtung": paragraphs_dachproben_sichtbegutachtung,
         "paragraphs_dachflaechen_aufmass": paragraphs_dachflaechen_aufmass,
         "paragraphs_dachprobenanalyse": paragraphs_dachprobenanalyse,
@@ -1794,8 +1841,6 @@ def build_report(
     if "normen_und_richtlinien" in context:
         context["normen_lines"] = context["normen_und_richtlinien"].splitlines()
 
-    #print(f"Context - paragraphs_dachprobenanalyse:\n{context['paragraphs_dachprobenanalyse']}")
-    #exit()
     tpl.render(context, autoescape=True)
 
     temp_rendered = output_path + ".rendered.docx"
@@ -1813,13 +1858,12 @@ def build_report(
                 para.paragraph_format.page_break_before = True
 
     doc.save(output_path)
+    try:
+        os.remove(temp_rendered)
+    except OSError:
+        logger.warning("Temporäre Renderdatei konnte nicht gelöscht werden: %s", temp_rendered)
 
-    input(
-        f"Datei prüfen:\n{output_path}\n\n"
-        "Beliebige Taste ..."
-    )
-
-    print(
+    logger.info(
         f"DOCX aus Template erzeugt: {output_path}"
     )
 
@@ -1848,236 +1892,171 @@ def build_report(
         print("PDF export failed. Please ensure LibreOffice is installed and 'soffice' is in your PATH.")
         print(f"Error: {e}")
 
+def update_project_status(ctx, project_list, project_item_id: int, value: str) -> None:
+    item = project_list.items.get_by_id(project_item_id)
+    item.set_property("Status", value)
+    item.update()
+    ctx.execute_query()
+
+
 def main():
     if not TEMPLATE_PATH.is_file():
-        raise FileNotFoundError(
-            f"Template nicht gefunden: {TEMPLATE_PATH}"
-        )
-    load_dotenv() # Load from .env file
+        raise FileNotFoundError(f"Template nicht gefunden: {TEMPLATE_PATH}")
 
-    log_document_runtime_environment()
-
-    SITE_URL = os.getenv("SITE_URL")
-    TENANT_ID = os.getenv("TENANT_ID")
-    CLIENT_ID = os.getenv("CLIENT_ID")
-    THUMBPRINT = os.getenv("THUMBPRINT")
+    load_dotenv()
+    site_url = os.getenv("SITE_URL")
+    tenant_id = os.getenv("TENANT_ID")
+    client_id = os.getenv("CLIENT_ID")
+    thumbprint = os.getenv("THUMBPRINT")
     cert_b64 = os.getenv("CERT_BASE64")
     cert_path_env = os.getenv("CERT_PATH")
 
-    missing = [
-        name
-        for name, value in {
-            "SITE_URL": SITE_URL,
-            "TENANT_ID": TENANT_ID,
-            "CLIENT_ID": CLIENT_ID,
-            "THUMBPRINT": THUMBPRINT,
-        }.items()
-        if not value
-    ]
-
+    required = {
+        "SITE_URL": site_url,
+        "TENANT_ID": tenant_id,
+        "CLIENT_ID": client_id,
+        "THUMBPRINT": thumbprint,
+    }
+    missing = [name for name, value in required.items() if not value]
     if missing:
-        raise ValueError(
-            f"Missing environment variables: {', '.join(missing)}"
-        )
+        raise ValueError(f"Fehlende Umgebungsvariablen: {', '.join(missing)}")
 
+    generated_cert_path = None
     if cert_b64:
-        cert_file_path = Path(tempfile.gettempdir()) / "cert.pem"
-
+        generated_cert_path = Path(tempfile.gettempdir()) / f"norproof_cert_{uuid.uuid4().hex}.pem"
         try:
-            cert_file_path.write_bytes(
-                base64.b64decode(cert_b64, validate=True)
-            )
+            generated_cert_path.write_bytes(base64.b64decode(cert_b64, validate=True))
         except Exception as exc:
-            raise ValueError(
-                "CERT_BASE64 is not valid Base64 data."
-            ) from exc
-
-        CERT_PATH = cert_file_path
-
+            generated_cert_path.unlink(missing_ok=True)
+            raise ValueError("CERT_BASE64 enthält keine gültigen Base64-Daten.") from exc
+        cert_path = generated_cert_path
     elif cert_path_env:
-        CERT_PATH = Path(cert_path_env)
-
-        if not CERT_PATH.is_file():
-            raise FileNotFoundError(
-                f"Certificate not found: {CERT_PATH}"
-            )
-
+        cert_path = Path(cert_path_env)
+        if not cert_path.is_file():
+            raise FileNotFoundError(f"Zertifikat nicht gefunden: {cert_path}")
     else:
-        raise ValueError(
-            "CERT_BASE64 or CERT_PATH is missing."
+        raise ValueError("CERT_BASE64 oder CERT_PATH fehlt.")
+
+    try:
+        ctx = ClientContext(base_url=site_url).with_client_certificate(
+            tenant=tenant_id,
+            client_id=client_id,
+            thumbprint=thumbprint,
+            cert_path=cert_path,
         )
-
-    ctx = ClientContext(
-        base_url=SITE_URL
-    ).with_client_certificate(
-        tenant=TENANT_ID,
-        client_id=CLIENT_ID,
-        thumbprint=THUMBPRINT,
-        cert_path=CERT_PATH,
-    )
-
-    # Liste "Dev_VC_Projekt" nur mit Status = "Offen"
-    project_list = ctx.web.lists.get_by_title("Tab_Projekte")
-
-    # Erstelle eine CAML-Abfrage, die nur Einträge mit Status "Dachprobenfotos erhalten" zurückliefert
-    caml = CamlQuery()
-    caml.ViewXml = """
-    <View>
-    <Query>
-        <Where>
-        <Eq>
-            <FieldRef Name='Status' />
-            <Value Type='Text'>Dachprobenfotos erhalten</Value>
-        </Eq>
-        </Where>
-    </Query>
-    </View>
-    """
-
-    # Führe die Abfrage aus
-    filtered_projects = project_list.get_items(caml).execute_query()
-
-    from datetime import datetime
-
-    caml = CamlQuery()
-    for project in filtered_projects:
-        props             = project.properties
-        print(props)
-        ID = props["ID"]
-        project_id  = props["Projekt_ID"]
-        # Format stand from "2024-06-07T07:00:00Z" to "07.06.2024"
-        stand = datetime.now().strftime("%d.%m.%Y")
-        project_titel  = props["Projekt_ID"]
-        project_strasse  = props["Stra_x00df_e"]
-        project_hausnummer  = props["Hausnummer"]
-        project_plz  = props["PLZ"]
-        project_ort  = props["Stadt"]
-        auftraggeber_id  = props["Title"]
-        _temp_img_dir = tempfile.mkdtemp(prefix="report_images_")
-
-        # Füge die Abfrage für den Auftraggeber hinzu
-        customer_list = ctx.web.lists.get_by_title("Dev_VC_Kunde")
-        caml.ViewXml = f"""
-        <View>
-        <Query>
-        <Where>
-            <Eq>
-            <FieldRef Name='Title' />
-            <Value Type='Text'>{auftraggeber_id}</Value>
-            </Eq>
-        </Where>
-        </Query>
-        </View>
+        project_list = ctx.web.lists.get_by_title("Tab_Projekte")
+        project_query = CamlQuery()
+        project_query.ViewXml = """
+        <View><Query><Where><Eq>
+          <FieldRef Name='Status' />
+          <Value Type='Text'>Dachbegutachtung eingereicht</Value>
+        </Eq></Where></Query></View>
         """
-        
-        # Führe die Abfrage aus
-        filtered_customer = customer_list.get_items(caml).execute_query()
-        if not filtered_customer:
-            print(f"Kein Kunde mit Title='{auftraggeber_id}' gefunden!")
-            continue
-        props = filtered_customer[0].properties
-        customer_name       = props["Title"]
-        customer_strasse    = props["field_4"]
-        customer_hausnummer = props["field_5"]
-        customer_plz        = props["field_3"]
-        customer_ort        = props["field_2"]
-        
-        texts = {
-            "stand": stand,
-            "projektnummer": project_id,
-            "projekt_titel": project_titel,
-            "projekt_strasse": project_strasse + " " + str(project_hausnummer),
-            "projekt_plz": project_plz + " " + project_ort,
-            "auftraggeber_name": customer_name,
-            "auftraggeber_strasse": customer_strasse + " " + str(customer_hausnummer),
-            "auftraggeber_plz": str(customer_plz) + " " + customer_ort,
-            "aufstellungs_ort": "58089 Hagen",
-            "aufstellungs_datum": "14.06.2024"
-        }
+        projects = project_list.get_items(project_query).execute_query()
+        logger.info("Zu verarbeitende Projekte: %d", len(projects))
 
-        gutachten_texte_list = ctx.web.lists.get_by_title("Dev_VC_Gutachten-Texte")
-        caml.ViewXml = f"""
-        <View>
-        <Query>
-            <Where>
-            <Eq>
-                <FieldRef Name='Projekt_ID' /> 
-                <Value Type='Text'>{auftraggeber_id}</Value>
-            </Eq>
-            </Where>
-        </Query>
-        </View>
-        """
+        from datetime import datetime
+        for project in projects:
+            props = project.properties
+            project_item_id = int(props["ID"])
+            project_id = str(props["Projekt_ID"])
+            customer_title = str(props["Title"])
+            image_temp_dir = tempfile.mkdtemp(prefix="report_images_")
+            local_outputs = []
+            try:
+                customer_query = CamlQuery()
+                customer_query.ViewXml = f"""
+                <View><Query><Where><Eq>
+                  <FieldRef Name='Title' />
+                  <Value Type='Text'>{xml_escape(customer_title)}</Value>
+                </Eq></Where></Query></View>
+                """
+                customer_list = ctx.web.lists.get_by_title("Dev_VC_Kunde")
+                customers = customer_list.get_items(customer_query).execute_query()
+                if len(customers) != 1:
+                    raise ValueError(
+                        f"Erwartet genau einen Kunden für {customer_title!r}, gefunden: {len(customers)}"
+                    )
+                customer = customers[0].properties
+                texts = {
+                    "stand": datetime.now().strftime("%d.%m.%Y"),
+                    "projektnummer": project_id,
+                    "projekt_titel": customer_title,
+                    "projekt_strasse": f"{props['Stra_x00df_e']} {props['Hausnummer']}",
+                    "projekt_plz": f"{props['PLZ']} {props['Stadt']}",
+                    "auftraggeber_name": customer["Title"],
+                    "auftraggeber_strasse": f"{customer['field_4']} {customer['field_5']}",
+                    "auftraggeber_plz": f"{customer['field_3']} {customer['field_2']}",
+                    "aufstellungs_ort": os.getenv("AUFSTELLUNGS_ORT", "58089 Hagen"),
+                    "aufstellungs_datum": datetime.now().strftime("%d.%m.%Y"),
+                }
 
-        #Gefilterte Items abfragen
-        gutachten_texte_filtered_items = gutachten_texte_list.get_items(caml).execute_query()
-        print(
-            f"Anzahl Gutachten-Texte gefunden: "
-            f"{len(gutachten_texte_filtered_items)}"
-        )
-        for item in gutachten_texte_filtered_items:
-            print(item.properties)
-        items_by_dach = defaultdict(list)
+                report_query = CamlQuery()
+                report_query.ViewXml = f"""
+                <View><Query><Where><Eq>
+                  <FieldRef Name='Projekt_ID' />
+                  <Value Type='Text'>{xml_escape(project_id)}</Value>
+                </Eq></Where></Query></View>
+                """
+                report_list = ctx.web.lists.get_by_title("Dev_VC_Gutachten-Texte")
+                report_items = report_list.get_items(report_query).execute_query()
+                if not report_items:
+                    raise ValueError(f"Keine Gutachten-Texte für {project_id} gefunden.")
 
-        for item in gutachten_texte_filtered_items:
-            dach_id = item.properties.get("Dach_ID")
+                items_by_roof = defaultdict(list)
+                for item in report_items:
+                    roof_id = str(item.properties.get("Dach_ID") or "").strip()
+                    if roof_id:
+                        items_by_roof[roof_id].append(item)
+                if not items_by_roof:
+                    raise ValueError(f"Keine Dachzuordnung für {project_id} gefunden.")
 
-            if dach_id:
-                items_by_dach[dach_id].append(item)
-        dict_result = extract_from_sharepoint(gutachten_texte_filtered_items, texts)
+                for roof_id in sorted(items_by_roof):
+                    with tempfile.NamedTemporaryFile(
+                        prefix=f"{project_id}_{roof_id}_", suffix=".docx", delete=False
+                    ) as handle:
+                        output_docx = handle.name
+                    local_outputs.append(output_docx)
+                    report_data = extract_from_sharepoint(items_by_roof[roof_id], texts)
+                    build_report(
+                        data=report_data,
+                        template_path=str(TEMPLATE_PATH),
+                        output_path=output_docx,
+                        export_pdf=False,
+                        _temp_img_dir=image_temp_dir,
+                        ctx=ctx,
+                    )
+                    upload_file_to_sharepoint_folder(
+                        ctx=ctx,
+                        local_file_path=output_docx,
+                        folder_server_relative_url=(
+                            f"/sites/Norproof/Projektdaten/{project_id}/Dächer/{roof_id}"
+                        ),
+                        target_file_name="Gutachten.docx",
 
-        for dach_id, dach_items in items_by_dach.items():
+                    )
+                    logger.info("Gutachten hochgeladen: %s / %s", project_id, roof_id)
 
-            with tempfile.NamedTemporaryFile(
-                prefix=f"{project_id}_{dach_id}_",
-                suffix=".docx",
-                delete=False
-            ) as f:
-                output_docx = f.name
+                update_project_status(ctx, project_list, project_item_id, "Gutachten erstellt")
+                logger.info("Projekt vollständig verarbeitet: %s", project_id)
+            finally:
+                for output in local_outputs:
+                    try:
+                        os.remove(output)
+                    except OSError:
+                        logger.warning("Temporäre Datei konnte nicht gelöscht werden: %s", output)
+                shutil.rmtree(image_temp_dir, ignore_errors=True)
+    finally:
+        if generated_cert_path is not None:
+            try:
+                generated_cert_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Temporäres Zertifikat konnte nicht gelöscht werden: %s", generated_cert_path)
 
-            dict_result = extract_from_sharepoint(
-                dach_items,
-                texts
-            )
-
-            build_report(
-            data=dict_result,
-            template_path=str(TEMPLATE_PATH),
-            output_path=output_docx,
-            export_pdf=False,
-            _temp_img_dir=_temp_img_dir,
-            ctx=ctx
-            )
-            uploaded = upload_file_to_sharepoint_folder(
-                ctx=ctx,
-                local_file_path=output_docx,
-                folder_server_relative_url=f"/sites/Norproof/Projektdaten/{project_id}",
-                target_file_name=f"{project_id}_{dach_id}_Gutachten.docx",
-                status_list_title="Tab_Projekte",
-                status_item_id=ID,
-                status_field_internal_name="Status",
-                status_value="Gutachten erstellt",
-            )
-            shutil.rmtree(_temp_img_dir, ignore_errors=True)
 
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:
-        print(f"Job failed: {e}", file=sys.stderr)
-        raise  # oder sys.exit(1)
-
-# if __name__ == "__main__":
-#     test_document = (
-#         BASE_DIR
-#         / "Output-TOC-Test-2.docx"
-#     )
-
-#     update_toc_page_numbers_without_roundtrip(
-#         docx_path=str(test_document),
-#         first_content_page=3,
-#     )
-
-#     print(
-#         f"Test abgeschlossen: {test_document}"
-#     )
+    except Exception:
+        logger.exception("Job fehlgeschlagen")
+        raise
