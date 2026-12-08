@@ -4,6 +4,7 @@ APScheduler==3.11.2
 azure-core==1.39.0
 azure-functions==1.24.0
 azure-storage-blob==12.28.0
+azure-storage-queue==12.15.0
 beautifulsoup4==4.14.3
 blinker==1.9.0
 bs4==0.0.2

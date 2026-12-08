@@ -2174,7 +2174,17 @@ def update_project_status(ctx, project_list, project_item_id: int, value: str) -
     ctx.execute_query()
 
 
-def main():
+def main(project_id: str | None = None):
+    requested_project_id = (
+        str(project_id).strip()
+        if project_id is not None
+        else None
+    )
+
+    if project_id is not None and not requested_project_id:
+        raise ValueError(
+            "project_id wurde übergeben, ist aber leer."
+        )
     if not TEMPLATE_PATH.is_file():
         raise FileNotFoundError(f"Template nicht gefunden: {TEMPLATE_PATH}")
 
@@ -2230,16 +2240,74 @@ def main():
             drive_name=os.getenv("GRAPH_DRIVE_NAME", "Projektdaten"),
             token=graph_token,
         )
-        project_list = ctx.web.lists.get_by_title("Tab_Projekte")
+        project_list = ctx.web.lists.get_by_title(
+            "Tab_Projekte"
+        )
+
         project_query = CamlQuery()
-        project_query.ViewXml = """
-        <View><Query><Where><Eq>
-          <FieldRef Name='Status' />
-          <Value Type='Text'>Dachbegutachtung eingereicht</Value>
-        </Eq></Where></Query></View>
-        """
-        projects = project_list.get_items(project_query).execute_query()
-        logger.info("Zu verarbeitende Projekte: %d", len(projects))
+
+        if requested_project_id:
+            escaped_project_id = xml_escape(
+                requested_project_id
+            )
+
+            project_query.ViewXml = f"""
+            <View>
+            <Query>
+                <Where>
+                <And>
+                    <Eq>
+                    <FieldRef Name="Projekt_ID" />
+                    <Value Type="Text">{escaped_project_id}</Value>
+                    </Eq>
+                    <Eq>
+                    <FieldRef Name="Status" />
+                    <Value Type="Text">Dachbegutachtung eingereicht</Value>
+                    </Eq>
+                </And>
+                </Where>
+            </Query>
+            <RowLimit>1</RowLimit>
+            </View>
+            """
+        else:
+            project_query.ViewXml = """
+            <View>
+            <Query>
+                <Where>
+                <Eq>
+                    <FieldRef Name="Status" />
+                    <Value Type="Text">Dachbegutachtung eingereicht</Value>
+                </Eq>
+                </Where>
+            </Query>
+            </View>
+            """
+
+        projects = (
+            project_list
+            .get_items(project_query)
+            .execute_query()
+        )
+
+        if requested_project_id and not projects:
+            logger.info(
+                "Projekt %s wird nicht verarbeitet: "
+                "nicht gefunden oder Status ist nicht "
+                "'Dachbegutachtung eingereicht'.",
+                requested_project_id,
+            )
+            return
+
+        logger.info(
+            "Zu verarbeitende Projekte: %d%s",
+            len(projects),
+            (
+                f" | Filter: {requested_project_id}"
+                if requested_project_id
+                else " | Fallback-Suche"
+            ),
+        )
 
         from datetime import datetime
         for project in projects:
@@ -2247,8 +2315,29 @@ def main():
             project_item_id = int(props["ID"])
             project_id = str(props["Projekt_ID"])
             customer_title = str(props["Title"])
-            image_temp_dir = tempfile.mkdtemp(prefix="report_images_")
+            image_temp_dir = tempfile.mkdtemp(
+                prefix="report_images_"
+            )
             local_outputs = []
+
+            logger.info(
+                "Projekt wird übernommen: %s | Listenelement-ID: %d",
+                project_id,
+                project_item_id,
+            )
+
+            update_project_status(
+                ctx=ctx,
+                project_list=project_list,
+                project_item_id=project_item_id,
+                value="Gutachten wird erstellt",
+            )
+
+            logger.info(
+                "Projektstatus gesetzt: %s → Gutachten wird erstellt",
+                project_id,
+            )
+
             try:
                 customer_query = CamlQuery()
                 customer_query.ViewXml = f"""
@@ -2360,8 +2449,45 @@ def main():
                         roof_id,
                     )
 
-                update_project_status(ctx, project_list, project_item_id, "Gutachten erstellt")
-                logger.info("Projekt vollständig verarbeitet: %s", project_id)
+                update_project_status(
+                    ctx=ctx,
+                    project_list=project_list,
+                    project_item_id=project_item_id,
+                    value="Gutachten erstellt",
+                )
+
+                logger.info(
+                    "Projekt vollständig verarbeitet: %s",
+                    project_id,
+                )
+
+            except Exception:
+                logger.exception(
+                    "Gutachtenerstellung fehlgeschlagen: %s",
+                    project_id,
+                )
+
+                try:
+                    update_project_status(
+                        ctx=ctx,
+                        project_list=project_list,
+                        project_item_id=project_item_id,
+                        value="Gutachtenerstellung fehlgeschlagen",
+                    )
+
+                    logger.info(
+                        "Fehlerstatus in SharePoint gesetzt: %s",
+                        project_id,
+                    )
+
+                except Exception:
+                    logger.exception(
+                        "Fehlerstatus konnte nicht gesetzt werden: %s",
+                        project_id,
+                    )
+
+                raise
+
             finally:
                 for output in local_outputs:
                     try:
