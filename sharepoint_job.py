@@ -36,6 +36,10 @@ import os
 import logging
 import hashlib
 import uuid
+import time
+import requests
+import msal
+from urllib.parse import quote, urlparse
 import html as html_lib
 import zipfile
 from lxml import etree
@@ -1129,6 +1133,186 @@ def patch_pageref_results(
         "erfolgreich in das DOCX geschrieben."
     )
 
+
+def acquire_graph_access_token(
+    tenant_id: str,
+    client_id: str,
+    thumbprint: str,
+    cert_path: Path,
+) -> str:
+    """Holt ein app-only Microsoft-Graph-Token per Zertifikat."""
+    private_key = cert_path.read_text(encoding="utf-8")
+    app = msal.ConfidentialClientApplication(
+        client_id=client_id,
+        authority=f"https://login.microsoftonline.com/{tenant_id}",
+        client_credential={
+            "private_key": private_key,
+            "thumbprint": thumbprint.replace(" ", ""),
+        },
+    )
+    result = app.acquire_token_for_client(
+        scopes=["https://graph.microsoft.com/.default"]
+    )
+    token = result.get("access_token")
+    if not token:
+        raise RuntimeError(
+            "Microsoft-Graph-Authentifizierung fehlgeschlagen: "
+            f"{result.get('error_description') or result}"
+        )
+    return token
+
+
+def graph_request_json(method: str, url: str, token: str):
+    response = requests.request(
+        method,
+        url,
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=120,
+    )
+    if not response.ok:
+        raise RuntimeError(
+            f"Microsoft Graph {method} {url} fehlgeschlagen: "
+            f"HTTP {response.status_code}: {response.text[:1000]}"
+        )
+    return response.json()
+
+
+def resolve_graph_site_and_drive(
+    site_url: str,
+    drive_name: str,
+    token: str,
+) -> tuple[str, str]:
+    parsed = urlparse(site_url)
+    site_path = parsed.path.rstrip("/")
+    site = graph_request_json(
+        "GET",
+        "https://graph.microsoft.com/v1.0/sites/"
+        f"{parsed.netloc}:{quote(site_path, safe='/')}?%24select=id",
+        token,
+    )
+    site_id = site["id"]
+    drives = graph_request_json(
+        "GET",
+        f"https://graph.microsoft.com/v1.0/sites/{site_id}/drives"
+        "?%24select=id,name,webUrl",
+        token,
+    )["value"]
+    matches = [d for d in drives if d.get("name") == drive_name]
+    if len(matches) != 1:
+        available = [d.get("name") for d in drives]
+        raise RuntimeError(
+            f"Graph-Laufwerk {drive_name!r} nicht eindeutig gefunden. "
+            f"Verfügbar: {available}"
+        )
+    return site_id, matches[0]["id"]
+
+
+def download_sharepoint_docx_as_pdf_via_graph(
+    drive_id: str,
+    drive_relative_path: str,
+    token: str,
+    output_pdf_path: str,
+) -> str:
+    encoded_path = quote(drive_relative_path.strip("/"), safe="/")
+    url = (
+        f"https://graph.microsoft.com/v1.0/drives/{drive_id}/root:/{encoded_path}"
+        ":/content?format=pdf"
+    )
+    response = None
+    for attempt in range(1, 6):
+        response = requests.get(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=300,
+            allow_redirects=True,
+        )
+        if response.ok:
+            break
+        if response.status_code not in {404, 409, 423, 429, 500, 502, 503, 504}:
+            break
+        wait_seconds = min(2 ** attempt, 20)
+        logger.warning(
+            "Graph-Rendering noch nicht verfügbar (HTTP %s), Versuch %d/5 in %ss.",
+            response.status_code,
+            attempt,
+            wait_seconds,
+        )
+        time.sleep(wait_seconds)
+    if response is None or not response.ok:
+        status = response.status_code if response is not None else "unbekannt"
+        details = response.text[:1000] if response is not None else "keine Antwort"
+        raise RuntimeError(
+            "Graph-DOCX-zu-PDF-Konvertierung fehlgeschlagen: "
+            f"HTTP {status}: {details}"
+        )
+    content_type = response.headers.get("Content-Type", "").lower()
+    if "pdf" not in content_type and not response.content.startswith(b"%PDF"):
+        raise RuntimeError(
+            f"Graph lieferte keine PDF-Datei, Content-Type={content_type!r}."
+        )
+    Path(output_pdf_path).write_bytes(response.content)
+    return output_pdf_path
+
+
+def clear_automatic_field_update_flags(docx_path: str) -> None:
+    """Verhindert, dass Word Online korrekte gecachte PAGEREF-Werte überschreibt."""
+    temp_path = docx_path + ".fieldflags.tmp"
+    w_ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    ns = {"w": w_ns}
+    with zipfile.ZipFile(docx_path, "r") as source:
+        with zipfile.ZipFile(temp_path, "w", zipfile.ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                content = source.read(item.filename)
+                if item.filename == "word/settings.xml":
+                    root = etree.fromstring(content)
+                    for node in root.xpath("//w:updateFields", namespaces=ns):
+                        node.getparent().remove(node)
+                    content = etree.tostring(
+                        root, xml_declaration=True, encoding="UTF-8", standalone=True
+                    )
+                elif item.filename == "word/document.xml":
+                    root = etree.fromstring(content)
+                    for node in root.xpath("//w:fldChar[@w:dirty]", namespaces=ns):
+                        node.attrib.pop(f"{{{w_ns}}}dirty", None)
+                    content = etree.tostring(
+                        root, xml_declaration=True, encoding="UTF-8", standalone=True
+                    )
+                target.writestr(item, content)
+    os.replace(temp_path, docx_path)
+
+
+def update_toc_page_numbers_from_pdf(
+    docx_path: str,
+    pdf_path: str,
+    first_content_page: int = 3,
+) -> str:
+    """Ermittelt Seiten im gerenderten PDF und schreibt PAGEREF-Ergebnisse ins DOCX."""
+    pageref_entries = extract_pageref_entries(docx_path)
+    if not pageref_entries:
+        raise RuntimeError("Keine PAGEREF-Felder im Inhaltsverzeichnis gefunden.")
+    bookmark_pages = find_pageref_pages_in_pdf(
+        pdf_path=pdf_path,
+        pageref_entries=pageref_entries,
+        first_content_page=first_content_page,
+    )
+    if len(bookmark_pages) != len(pageref_entries):
+        missing = [
+            entry["bookmark"] for entry in pageref_entries
+            if entry["bookmark"] not in bookmark_pages
+        ]
+        raise RuntimeError(
+            "Nicht für alle TOC-Einträge wurde eine Seite ermittelt. "
+            f"Fehlend: {missing}"
+        )
+    patch_pageref_results(
+        docx_path=docx_path,
+        bookmark_page_numbers=bookmark_pages,
+    )
+    clear_automatic_field_update_flags(docx_path)
+    logger.info("%d TOC-Seitenzahlen aus Graph-PDF übernommen.", len(bookmark_pages))
+    return docx_path
+
+
 def update_toc_page_numbers_without_roundtrip(
     docx_path: str,
     first_content_page: int = 3,
@@ -1575,6 +1759,21 @@ def extract_table_rows_from_data_field(raw_data: str) -> List[Dict[str, Any]]:
 
     for index in range(0, len(parts), 3):
         nr, description, image_src = parts[index:index + 3]
+        nr = nr.strip()
+        description = description.strip()
+
+        image_src = (
+            image_src
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace("\t", "")
+            .replace("\u200b", "")
+            .replace("\u200c", "")
+            .replace("\u200d", "")
+            .replace("\ufeff", "")
+            .strip()
+        )
+
         if not nr and not description and not image_src:
             continue
 
@@ -1648,8 +1847,31 @@ def build_report(
         # SharePoint-Rich-Text dekodieren und HTML entfernen
         decoded_src = html_lib.unescape(str(img_src))
         src_soup = BeautifulSoup(decoded_src, "html.parser")
-        clean_src = src_soup.get_text("", strip=True).replace("\\", "/")
-        clean_src = clean_src.lstrip("/")
+
+        clean_src = src_soup.get_text("", strip=True)
+
+        # SharePoint-Rich-Text kann unsichtbare Zeilenumbrüche,
+        # Tabs, Zero-Width-Zeichen und geschützte Leerzeichen enthalten.
+        clean_src = (
+            clean_src
+            .replace("\\", "/")
+            .replace("\r", "")
+            .replace("\n", "")
+            .replace("\t", "")
+            .replace("\u200b", "")
+            .replace("\u200c", "")
+            .replace("\u200d", "")
+            .replace("\ufeff", "")
+            .replace("\xa0", " ")
+            .strip()
+            .lstrip("/")
+        )
+
+        # Mehrfache Schrägstriche normalisieren.
+        clean_src = re.sub(r"/{2,}", "/", clean_src)
+
+        if not clean_src:
+            return None
 
         # Serverrelativen Pfad zur Bibliothek "Projektdaten" bilden
         if clean_src.startswith("sites/Norproof/"):
@@ -1926,27 +2148,8 @@ def build_report(
         f"DOCX aus Template erzeugt: {output_path}"
     )
 
-    try:
-        update_toc_page_numbers_without_roundtrip(
-            docx_path=output_path,
-            first_content_page=3,
-        )
-
-        logger.info(
-            "TOC-Seitenzahlen serverseitig aktualisiert: %s",
-            output_path,
-        )
-
-    except FileNotFoundError as exc:
-        if "LibreOffice wurde nicht gefunden" not in str(exc):
-            raise
-
-        enable_update_fields_on_open(output_path)
-
-        logger.warning(
-            "LibreOffice ist nicht verfügbar. "
-            "Das Inhaltsverzeichnis wird beim Öffnen in Word aktualisiert."
-        )
+    # Die TOC-Seitenzahlen werden nach dem vorläufigen SharePoint-Upload
+    # über Microsoft Graph aus einer serverseitig gerenderten PDF ermittelt.
 
     if not export_pdf:
         return
@@ -2015,6 +2218,17 @@ def main():
             client_id=client_id,
             thumbprint=thumbprint,
             cert_path=cert_path,
+        )
+        graph_token = acquire_graph_access_token(
+            tenant_id=tenant_id,
+            client_id=client_id,
+            thumbprint=thumbprint,
+            cert_path=cert_path,
+        )
+        _, graph_drive_id = resolve_graph_site_and_drive(
+            site_url=site_url,
+            drive_name=os.getenv("GRAPH_DRIVE_NAME", "Projektdaten"),
+            token=graph_token,
         )
         project_list = ctx.web.lists.get_by_title("Tab_Projekte")
         project_query = CamlQuery()
@@ -2098,16 +2312,53 @@ def main():
                         _temp_img_dir=image_temp_dir,
                         ctx=ctx,
                     )
+                    target_folder = (
+                        f"/sites/Norproof/Projektdaten/{project_id}/Dächer/{roof_id}"
+                    )
+                    target_name = "Gutachten.docx"
+
+                    # 1. Vorläufig hochladen, damit Microsoft 365 das Dokument rendert.
                     upload_file_to_sharepoint_folder(
                         ctx=ctx,
                         local_file_path=output_docx,
-                        folder_server_relative_url=(
-                            f"/sites/Norproof/Projektdaten/{project_id}/Dächer/{roof_id}"
-                        ),
-                        target_file_name="Gutachten.docx",
-
+                        folder_server_relative_url=target_folder,
+                        target_file_name=target_name,
                     )
-                    logger.info("Gutachten hochgeladen: %s / %s", project_id, roof_id)
+
+                    with tempfile.NamedTemporaryFile(
+                        prefix=f"{project_id}_{roof_id}_", suffix=".pdf", delete=False
+                    ) as pdf_handle:
+                        graph_pdf_path = pdf_handle.name
+                    local_outputs.append(graph_pdf_path)
+
+                    # Pfad relativ zur Dokumentbibliothek "Projektdaten".
+                    drive_relative_path = (
+                        f"{project_id}/Dächer/{roof_id}/{target_name}"
+                    )
+                    download_sharepoint_docx_as_pdf_via_graph(
+                        drive_id=graph_drive_id,
+                        drive_relative_path=drive_relative_path,
+                        token=graph_token,
+                        output_pdf_path=graph_pdf_path,
+                    )
+                    update_toc_page_numbers_from_pdf(
+                        docx_path=output_docx,
+                        pdf_path=graph_pdf_path,
+                        first_content_page=3,
+                    )
+
+                    # 2. Finale DOCX-Datei mit korrekten sichtbaren TOC-Seitenzahlen überschreiben.
+                    upload_file_to_sharepoint_folder(
+                        ctx=ctx,
+                        local_file_path=output_docx,
+                        folder_server_relative_url=target_folder,
+                        target_file_name=target_name,
+                    )
+                    logger.info(
+                        "Gutachten final mit TOC hochgeladen: %s / %s",
+                        project_id,
+                        roof_id,
+                    )
 
                 update_project_status(ctx, project_list, project_item_id, "Gutachten erstellt")
                 logger.info("Projekt vollständig verarbeitet: %s", project_id)

@@ -1,8 +1,71 @@
+# Git and development configuration
+.git/
+.github/
+.gitignore
+.vscode/
+
+# Python environments, caches and tests
 .venv/
+venv/
+env/
+ENV/
+.python_packages/
 __pycache__/
 *.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets and local Azure configuration
 .env
+.env.*
 local.settings.json
+AzureConfig
+appsettings.json
+.secrets/
+secrets/
+
+*.pem
+*.pfx
+*.p12
+*.key
+*.crt
+*.cer
+*.publishsettings
+
+# Local Azure exports and helper files
 doc-gen-prod-appsettings-backup.json
 doc-gen-prod-runtime-backup.json
 Invoke_Function.txt
+commands.txt
+
+# Azurite emulator data
+__blobstorage__/
+__queuestorage__/
+__azurite_db_*.json
+*.azurite*
+
+# Local diagnostics, backups and obsolete scripts
+check_graph_permissions.py
+sharepoint_job_before_*.py
+sp_*.py
+
+# Temporary and generated files
+Gutachten.docx
+*_Gutachten.docx
+_render_*.docx
+*.rendered.docx
+*.fields.tmp
+*.fieldflags.tmp
+~$*.docx
+*.tmp
+*.temp
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini

@@ -1,58 +1,130 @@
+# ============================================================
+# Python
+# ============================================================
+
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Virtual environments and locally restored dependencies
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+.python_packages/
+
+# ============================================================
+# Secrets and local Azure configuration
+# ============================================================
+
+.env
+.env.*
+!.env.example
+
+local.settings.json
+AzureConfig
+appsettings.json
+.secrets/
+secrets/
+
+*.pem
+*.pfx
+*.p12
+*.key
+*.crt
+*.cer
+*.publishsettings
+
+# Exported Azure configuration and local helper files
+doc-gen-prod-appsettings-backup.json
+doc-gen-prod-runtime-backup.json
+Invoke_Function.txt
+commands.txt
+
+# ============================================================
+# Azurite local storage emulator
+# ============================================================
+
+__blobstorage__/
+__queuestorage__/
+__azurite_db_*.json
+*.azurite*
+
+# ============================================================
+# Generated reports and temporary Office files
+# ============================================================
+
+Gutachten.docx
+*_Gutachten.docx
+_render_*.docx
+*.rendered.docx
+*.fields.tmp
+*.fieldflags.tmp
+~$*.docx
+
+*.tmp
+*.temp
+*.log
+
+# ============================================================
+# Local diagnostic and obsolete scripts
+# ============================================================
+
+check_graph_permissions.py
+sharepoint_job_before_*.py
+sp_*.py
+
+# ============================================================
+# Node.js
+# ============================================================
+
+node_modules/
+dist/
+
+# ============================================================
+# .NET and Visual Studio
+# ============================================================
+
 bin/
 **/bin/
 !Modules/**
-obj
-csx
-.vs
-edge
-Publish
 
-commands.txt
-main.py
-Gutachten.docx
-
+obj/
+.vs/
 *.user
 *.suo
 *.cscfg
 *.Cache
 project.lock.json
 
-/packages
-/TestResults
+packages/
+TestResults/
+tools/NuGet.exe
+App_Data/
 
-/tools/NuGet.exe
-/App_Data
-/secrets
-/data
-.secrets
-appsettings.json
-local.settings.json
+# ============================================================
+# Deployment output
+# ============================================================
 
-node_modules
-dist
+Publish/
+edge/
 
-# Local python packages
-.python_packages/
+# ============================================================
+# Editor and operating-system files
+# ============================================================
 
-# Python Environments
-.env
-.venv
-env/
-venv/
-ENV/
-env.bak/
-venv.bak/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.example.json
 
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
-
-# Azurite artifacts
-__blobstorage__
-__queuestorage__
-__azurite_db*__.json
-
-doc-gen-prod-appsettings-backup.json
-doc-gen-prod-runtime-backup.json
-Invoke_Function.txt
+.DS_Store
+Thumbs.db
+Desktop.ini
